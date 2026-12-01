@@ -175,3 +175,9 @@ def test_decoder_mask_never_permits_a_pad_key() -> None:
 def test_masks_respect_device_argument() -> None:
     mask = causal_mask(4, device=torch.device("cpu"))
     assert mask.device.type == "cpu"
+
+
+def test_negative_causal_mask_size_is_rejected() -> None:
+    """A negative length is a caller error, not an empty mask."""
+    with pytest.raises(ValueError, match="non-negative"):
+        causal_mask(-1)

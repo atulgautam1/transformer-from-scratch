@@ -10,7 +10,14 @@ from __future__ import annotations
 
 import pytest
 
-from transformer.utils import ConfigError, ModelConfig, load_config
+from transformer.utils import (
+    ConfigError,
+    DataConfig,
+    InferenceConfig,
+    ModelConfig,
+    TrainingConfig,
+    load_config,
+)
 
 from .conftest import CONFIG_DIR
 
@@ -39,6 +46,7 @@ def test_d_model_divisible_by_n_heads_in_every_config(filename: str) -> None:
     model = load_config(CONFIG_DIR / filename).model
     assert model.d_model % model.n_heads == 0
     assert model.d_k * model.n_heads == model.d_model
+    assert model.d_v == model.d_k, "the paper sets d_v = d_k"
 
 
 def test_paper_base_config_matches_published_hyperparameters() -> None:
@@ -147,3 +155,81 @@ def test_indivisible_d_model_is_rejected() -> None:
 def test_out_of_range_model_values_are_rejected(kwargs: dict, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         ModelConfig(**kwargs).validate()
+
+
+@pytest.mark.parametrize(
+    ("section", "kwargs", "match"),
+    [
+        ("data", {"max_tokens_per_batch": 0}, "max_tokens_per_batch"),
+        ("data", {"max_seq_len": 0}, "max_seq_len"),
+        ("training", {"warmup_steps": 0}, "warmup_steps"),
+        ("training", {"label_smoothing": 1.0}, "label_smoothing"),
+        ("training", {"grad_accum_steps": 0}, "grad_accum_steps"),
+        ("inference", {"beam_size": 0}, "beam_size"),
+        ("inference", {"length_penalty": -1.0}, "length_penalty"),
+    ],
+)
+def test_out_of_range_section_values_are_rejected(
+    section: str, kwargs: dict, match: str
+) -> None:
+    """Each config section must validate its own invariants.
+
+    Why it matters: ``warmup_steps=0`` divides by zero inside the Noam schedule and
+    ``beam_size=0`` returns no hypotheses -- both would surface as a crash deep in a
+    training run rather than at load time. Validating at the boundary turns a
+    mid-Colab-session failure into an immediate error message.
+    """
+    classes = {
+        "data": DataConfig,
+        "training": TrainingConfig,
+        "inference": InferenceConfig,
+    }
+    with pytest.raises(ConfigError, match=match):
+        classes[section](**kwargs).validate()
+
+
+def test_circular_extends_is_detected() -> None:
+    """A cycle in ``extends`` must raise rather than recurse forever."""
+    first = CONFIG_DIR / "_tmp_cycle_a.yaml"
+    second = CONFIG_DIR / "_tmp_cycle_b.yaml"
+    first.write_text("extends: _tmp_cycle_b.yaml\n", encoding="utf-8")
+    second.write_text("extends: _tmp_cycle_a.yaml\n", encoding="utf-8")
+    try:
+        with pytest.raises(ConfigError, match="circular"):
+            load_config(first)
+    finally:
+        first.unlink()
+        second.unlink()
+
+
+def test_non_mapping_yaml_is_rejected() -> None:
+    """A YAML list or scalar is not a valid config."""
+    bad = CONFIG_DIR / "_tmp_not_mapping.yaml"
+    bad.write_text("- one\n- two\n", encoding="utf-8")
+    try:
+        with pytest.raises(ConfigError, match="mapping"):
+            load_config(bad)
+    finally:
+        bad.unlink()
+
+
+def test_unknown_top_level_key_is_rejected() -> None:
+    bad = CONFIG_DIR / "_tmp_bad_top.yaml"
+    bad.write_text("learning_rate: 0.1\n", encoding="utf-8")
+    try:
+        with pytest.raises(ConfigError, match="top-level"):
+            load_config(bad)
+    finally:
+        bad.unlink()
+
+
+def test_empty_config_falls_back_to_defaults() -> None:
+    """An empty file must yield the default configuration, named after the file."""
+    empty = CONFIG_DIR / "_tmp_empty.yaml"
+    empty.write_text("", encoding="utf-8")
+    try:
+        config = load_config(empty)
+        assert config.name == "_tmp_empty"
+        assert config.model.d_model == 512
+    finally:
+        empty.unlink()

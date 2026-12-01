@@ -811,3 +811,57 @@ def test_gradients_reach_every_projection() -> None:
         assert bool(torch.isfinite(param.grad).all()), f"{name} has non-finite gradient"
         if "weight" in name:
             assert param.grad.abs().sum() > 0, f"{name} gradient is identically zero"
+
+
+def test_mask_with_nonsingleton_extra_dims_is_rejected() -> None:
+    """A mask that cannot broadcast must fail loudly rather than be reshaped.
+
+    Why it matters: leading singleton dims are squeezed as a convenience, but a
+    genuinely over-ranked mask (e.g. a per-head mask handed to unbatched logits)
+    indicates a caller error. Silently squeezing a non-singleton dim would drop
+    real masking information.
+    """
+    query = torch.randn(4, 8)
+    bad_mask = torch.ones(2, 3, 4, 4, dtype=torch.bool)
+    with pytest.raises(ValueError, match="non-singleton"):
+        scaled_dot_product_attention(query, query, query, bad_mask)
+
+
+def test_extra_repr_reports_head_dimensions() -> None:
+    """``repr`` must expose d_model, h and d_k.
+
+    Why it matters: this is the line a reader checks when debugging a shape error
+    in a stacked model, and ``d_k`` is derived rather than configured.
+    """
+    text = repr(MultiHeadAttention(d_model=32, n_heads=4))
+    for fragment in ("d_model=32", "n_heads=4", "d_k=8", "d_v=8"):
+        assert fragment in text, f"{fragment!r} missing from repr: {text}"
+
+
+@pytest.mark.parametrize("mask_shape", [(5, 5), (2, 5, 5)])
+def test_low_rank_mask_broadcasts_over_batch_and_heads(mask_shape: tuple[int, ...]) -> None:
+    """A ``(L_q, L_k)`` or ``(B, L_q, L_k)`` mask must lift to 4D multi-head logits.
+
+    Why it matters: a bare causal mask is naturally 2D and a per-example mask 3D,
+    while multi-head logits are ``(B, h, L_q, L_k)``. Requiring callers to unsqueeze
+    by hand is how off-by-one axis errors get introduced, so the padding happens in
+    one tested place. Correctness is checked by comparing against the same mask
+    expanded explicitly to full rank -- if the new axes were inserted in the wrong
+    position, the two would disagree.
+    """
+    batch, heads, length, dim = 2, 4, 5, 8
+    q = torch.randn(batch, heads, length, dim)
+    k = torch.randn(batch, heads, length, dim)
+    v = torch.randn(batch, heads, length, dim)
+
+    low_rank = torch.tril(torch.ones(*mask_shape, dtype=torch.bool))
+    full_rank = low_rank.reshape(
+        (batch, 1, length, length) if len(mask_shape) == 3 else (1, 1, length, length)
+    ).expand(batch, heads, length, length)
+
+    broadcast_out, _ = scaled_dot_product_attention(q, k, v, low_rank)
+    explicit_out, _ = scaled_dot_product_attention(q, k, v, full_rank)
+
+    assert_close(
+        broadcast_out, explicit_out, "low-rank mask must broadcast like the explicit one"
+    )
