@@ -1,0 +1,26 @@
+# ---------------------------------------------------------------------------
+# Core — needed from milestone M0 onward.
+#
+# NOTE ON TORCH: this project is developed on a machine with no NVIDIA GPU
+# (Intel Iris Xe integrated graphics), so the CPU-only wheel is used locally:
+#
+#     pip install torch --index-url https://download.pytorch.org/whl/cpu
+#
+# Google Colab already ships a CUDA build; do not reinstall torch there.
+# ---------------------------------------------------------------------------
+torch>=2.2
+pyyaml>=6.0
+numpy>=1.24
+
+# ---------------------------------------------------------------------------
+# Data pipeline — needed from M5 onward. Not installed yet.
+# ---------------------------------------------------------------------------
+# tokenizers>=0.15
+# datasets>=2.18
+
+# ---------------------------------------------------------------------------
+# Training / evaluation — needed from M6 onward. Not installed yet.
+# ---------------------------------------------------------------------------
+# tensorboard>=2.16
+# tqdm>=4.66
+# sacrebleu>=2.4

@@ -1,0 +1,19 @@
+# ---------------------------------------------------------------------------
+# Transformer (big) -- Table 3 "big" row.  Documented for completeness; this is
+# ~213M parameters and 300k training steps (3.5 days on 8x P100).  Not trainable
+# within this project's compute budget.  Kept so the architecture code is proven
+# to scale and so the parameter-count test can cover it.
+# ---------------------------------------------------------------------------
+extends: base.yaml
+name: big
+
+model:
+  d_model: 1024
+  n_heads: 16             # d_k = d_v = 1024 / 16 = 64 (unchanged)
+  d_ff: 4096
+  dropout: 0.3            # P_drop = 0.3 for EN-DE big (0.1 for EN-FR)
+  attention_dropout: 0.1
+
+training:
+  max_steps: 300000
+  keep_last_n_checkpoints: 20   # section 6.1: average last 20 checkpoints

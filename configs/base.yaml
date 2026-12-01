@@ -1,0 +1,56 @@
+# ---------------------------------------------------------------------------
+# Transformer (base) -- the exact configuration from Vaswani et al. 2017.
+#
+# Table 3, "base" row / section 5.  This config is NOT our primary training run
+# (see deviation D1/D2 in docs/deviations.md): 65M parameters on a free Colab T4
+# is not trainable to the paper's 100k steps.  It exists so that the architecture
+# can be verified structurally -- tests/test_transformer.py asserts the parameter
+# count matches the paper's reported 65M.
+# ---------------------------------------------------------------------------
+name: base
+seed: 42
+deterministic: false
+
+model:
+  vocab_size: 37000       # shared source/target BPE vocabulary (section 5.1)
+  d_model: 512
+  n_heads: 8              # d_k = d_v = 512 / 8 = 64
+  n_encoder_layers: 6     # N = 6
+  n_decoder_layers: 6
+  d_ff: 2048              # 4 * d_model
+  max_seq_len: 512
+  dropout: 0.1            # P_drop = 0.1
+  attention_dropout: 0.1
+  norm_position: post     # LayerNorm(x + Sublayer(x)), as published
+  pos_encoding: sinusoidal
+  share_embeddings: true  # section 3.4 weight tying
+  bias: true
+
+data:
+  dataset: wmt14
+  src_lang: en
+  tgt_lang: de
+  vocab_size: 37000
+  shared_vocab: true
+  max_tokens_per_batch: 25000   # section 5.1
+  max_seq_len: 256
+
+training:
+  max_steps: 100000       # section 5.2: base model trained for 100k steps
+  warmup_steps: 4000      # section 5.3
+  label_smoothing: 0.1    # section 5.4
+  adam_beta1: 0.9
+  adam_beta2: 0.98        # NOT the PyTorch default of 0.999
+  adam_eps: 1.0e-9
+  grad_accum_steps: 1
+  use_amp: false
+  log_every: 100
+  eval_every: 5000
+  save_every: 5000
+  keep_last_n_checkpoints: 5    # section 6.1: average last 5 checkpoints
+
+inference:
+  beam_size: 4            # section 6.1
+  length_penalty: 0.6     # alpha = 0.6
+  max_decode_len_offset: 50
+  use_kv_cache: true

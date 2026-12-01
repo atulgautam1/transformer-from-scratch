@@ -1,0 +1,39 @@
+# ---------------------------------------------------------------------------
+# Tiny CPU config.  Used by the unit tests and the 20-sentence overfit smoke
+# test (milestone M4).  Deliberately small enough that a full forward+backward
+# runs in milliseconds on a CPU, and small enough that exhaustive / brute-force
+# property tests (e.g. enumerating all sequences for beam-search optimality)
+# are tractable.
+# ---------------------------------------------------------------------------
+extends: base.yaml
+name: tiny_debug
+seed: 1234
+deterministic: true
+
+model:
+  vocab_size: 64
+  d_model: 32
+  n_heads: 4              # d_k = 8
+  n_encoder_layers: 2
+  n_decoder_layers: 2
+  d_ff: 64
+  max_seq_len: 32
+  dropout: 0.0            # disabled so tests are deterministic without eval() juggling
+  attention_dropout: 0.0
+
+data:
+  dataset: dummy
+  vocab_size: 64
+  max_tokens_per_batch: 256
+  max_seq_len: 16
+
+training:
+  max_steps: 200
+  warmup_steps: 20
+  log_every: 10
+  eval_every: 50
+  save_every: 50
+
+inference:
+  beam_size: 2
+  max_decode_len_offset: 8

@@ -1,0 +1,32 @@
+# Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+
+# Project artifacts (large / regenerable)
+data/
+checkpoints/
+runs/
+experiments/*/
+!experiments/.gitkeep
+*.pt
+*.ckpt
+*.model
+*.vocab
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/
