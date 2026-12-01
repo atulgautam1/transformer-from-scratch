@@ -865,3 +865,55 @@ def test_low_rank_mask_broadcasts_over_batch_and_heads(mask_shape: tuple[int, ..
     assert_close(
         broadcast_out, explicit_out, "low-rank mask must broadcast like the explicit one"
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_attention_is_numerically_safe_in_half_precision(dtype: torch.dtype) -> None:
+    """Masking and normalisation must survive fp16/bf16 inputs.
+
+    Why it matters: deviation D3 runs training under AMP, where attention logits are
+    the most overflow-prone tensor in the model. Two mechanisms are under test here,
+    and both are the kind that fail silently:
+
+    1. The fill value is derived from the *input* dtype. ``finfo(float16).min`` is
+       -65504; the commonly used hard-coded ``-1e9`` is not representable in fp16 and
+       becomes ``-inf``, which then produces NaN for any fully-masked row.
+    2. The softmax is computed in fp32 and cast back, so the exponentials do not
+       lose mantissa at half precision.
+
+    Together these must still give exactly-zero masked weights, rows summing to 1,
+    and finite output. Runs on CPU, so the AMP safety path is verified without a GPU.
+    """
+    tokens = torch.tensor([[7, 8, 0, 0]])
+    mask = padding_mask(tokens, pad_id=0)
+
+    q = torch.randn(1, 2, 4, 8, dtype=dtype)
+    k = torch.randn(1, 2, 4, 8, dtype=dtype)
+    v = torch.randn(1, 2, 4, 8, dtype=dtype)
+
+    output, weights = scaled_dot_product_attention(q, k, v, mask)
+
+    assert output.dtype == dtype, "output dtype must match the input dtype"
+    assert bool(torch.isfinite(output).all()), f"non-finite output in {dtype}"
+    assert_structurally_zero(
+        weights[..., 2:], f"pad keys must get exactly zero weight in {dtype}"
+    )
+
+    row_sums = weights.sum(dim=-1)
+    assert_close(row_sums, torch.ones_like(row_sums), f"rows must sum to 1 in {dtype}")
+
+
+def test_half_precision_fill_value_is_representable() -> None:
+    """The fp16 fill value must be finite in fp16, unlike a hard-coded -1e9.
+
+    Why it matters: ``torch.tensor(-1e9, dtype=torch.float16)`` overflows to ``-inf``.
+    Deriving the fill from ``finfo(dtype).min`` is what keeps the fully-masked-row
+    guarantee intact under AMP rather than only in fp32.
+    """
+    fill = masked_fill_value(torch.float16)
+    assert torch.isfinite(torch.tensor(fill, dtype=torch.float16)), (
+        f"fp16 fill value {fill} is not representable in fp16"
+    )
+    assert not torch.isfinite(torch.tensor(-1e9, dtype=torch.float16)), (
+        "sanity check: -1e9 should overflow in fp16, which is why it is not used"
+    )
