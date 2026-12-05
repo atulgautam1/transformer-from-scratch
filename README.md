@@ -23,15 +23,20 @@ form, a conservation law, an invariance, or a gradient path. See
 |---|---|---|
 | **M0** | Scaffold, typed config system, seeding, test harness | ✅ complete |
 | **M1** | Scaled dot-product attention, multi-head attention, masking | ✅ complete |
-| M2 | Positional encoding, FFN, embeddings, hand-written LayerNorm | pending review |
-| M3 | Encoder, decoder, full model assembly (65M param check) | — |
+| **M2** | Positional encoding, FFN, embeddings, hand-written LayerNorm | ✅ complete |
+| **M3** | Encoder, decoder, full model assembly, parameter accounting | ✅ complete |
 | M4 | Label-smoothing loss, Noam schedule, overfit smoke test | — |
 | M5 | BPE tokenizer, dataset, token-based batching | — |
 | M6 | Training loop: AMP, grad accumulation, checkpoint/resume | — |
 | M7 | Greedy + beam search, KV cache, SacreBLEU | — |
 | M8 | Colab training run, ablations, attention visualizations | — |
 
-**122 tests passing.** No component advances until its property test is green.
+**345 tests passing.** No component advances until its property test is green.
+
+The assembled model trains: `scripts/demo.py` overfits a synthetic copy task to 100%
+token accuracy in ~600 steps on CPU, which exercises the full forward and backward
+path end to end. It uses plain cross-entropy and plain Adam — the paper's label
+smoothing and Noam schedule are M4.
 
 ---
 
@@ -54,10 +59,26 @@ python -m venv .venv
 
 # Lint
 .venv/Scripts/python.exe -m ruff check src tests
+
+# Build the model, print its parameter accounting, overfit a copy task
+.venv/Scripts/python.exe scripts/demo.py
+.venv/Scripts/python.exe scripts/demo.py --config configs/base.yaml --skip-training
 ```
 
-On Colab, PyTorch is preinstalled — do **not** reinstall it. Clone the repo, then
-`pip install -r requirements.txt`.
+### Google Colab
+
+Open [`notebooks/colab_bootstrap.ipynb`](https://colab.research.google.com/github/atulgautam1/transformer-from-scratch/blob/main/notebooks/colab_bootstrap.ipynb)
+and run it top to bottom. It clones the repo, installs the dependencies, runs the
+suite, and validates the attention kernels on the GPU.
+
+Colab preinstalls a CUDA build of PyTorch, so the notebook installs with
+`pip install -e . --no-deps` — that makes it impossible for pip to resolve the
+`torch>=2.2` pin and replace the CUDA wheel. Do not run a bare
+`pip install -r requirements.txt` there.
+
+Note that the suite's `device` fixture is pinned to CPU by design (see
+`tests/conftest.py`), so `pytest` on Colab exercises the same path as the dev machine;
+section 5 of the notebook is what actually covers CUDA and fp16.
 
 ---
 
@@ -74,12 +95,25 @@ src/transformer/
   modules/          paper section 3, one file per component
     attention.py      scaled dot-product + multi-head attention (3.2)
     masking.py        padding and causal masks (3.1)
-  model/            encoder, decoder, assembly                      [M3]
+    positional.py     sinusoidal + learned positional encoding (3.5)
+    feedforward.py    position-wise FFN (3.3)
+    embeddings.py     sqrt(d_model) scaling, 3-way weight tying (3.4)
+    normalization.py  hand-written LayerNorm, residual sublayer (3.1)
+  model/            encoder, decoder, full assembly (3.1)
+    encoder.py        EncoderLayer, Encoder
+    decoder.py        DecoderLayer, Decoder
+    transformer.py    the assembled model + parameter accounting
   data/             tokenizer, dataset, token-based batching        [M5]
   training/         loss, LR schedule, trainer                      [M4/M6]
   inference/        greedy, beam search, KV cache                   [M7]
   evaluation/       BLEU, perplexity                                [M7]
   utils/            typed config loader, seeding
+
+scripts/
+  demo.py           build + inspect + overfit a copy task (no deps on M4+)
+
+notebooks/
+  colab_bootstrap.ipynb   clone, install, test and GPU-check on Colab
 
 tests/              one property suite per component
 docs/

@@ -35,7 +35,9 @@ memory low (requirement 9).
 `1/sqrt(d_k)` behaviour under test is numerically identical to the paper's.
 
 The exact paper configuration remains in `configs/base.yaml` and is verified
-structurally — M3 asserts its parameter count matches the published 65M.
+structurally: M3 asserts its parameter count against a closed form derived from the
+paper, which gives **63,082,496**. That is ~3% below the published 65M, and the gap
+is unresolved — see finding F1 below.
 
 ### D3 — Mixed precision and gradient accumulation · planned
 
@@ -52,7 +54,7 @@ are fp16/bf16, and masks with `finfo(dtype).min` rather than a hard-coded `-1e9`
 
 ## Architecture
 
-### D6 — Pre-LN available behind a flag · active (config), planned (model)
+### D6 — Pre-LN available behind a flag · active
 
 Post-LN `LayerNorm(x + Sublayer(x))` is the published formulation and remains the
 default (`norm_position: post`). Pre-LN `x + Sublayer(LayerNorm(x))` is selectable.
@@ -63,6 +65,12 @@ assert this, M8 measures it — post-LN vs pre-LN × warmup on/off is a planned
 ablation. The flag exists so the paper's own design choice can be shown to matter.
 
 Additive only; the default path is unchanged.
+
+Implemented in `SublayerConnection` as of M2, and wired through `Encoder`/`Decoder`
+in M3. One consequence is not a free choice: a pre-LN stack ends on a residual add,
+so it needs a final `LayerNorm` after the last layer or the unnormalized residual
+stream reaches the output projection. Post-LN needs none, and Figure 1 shows none.
+Both facts are pinned by `test_final_norm_exists_only_for_prenorm`.
 
 ### D10 — Xavier-uniform initialization · active
 
@@ -123,7 +131,7 @@ average the last `N` checkpoints by *step* at a fixed step interval.
 
 Equivalent in spirit; the averaging arithmetic is unchanged.
 
-### D9 — Shared vocabulary and 3-way weight tying as default · active (config)
+### D9 — Shared vocabulary and 3-way weight tying as default · active
 
 Matches the paper's EN-DE setup (§3.4: input embedding, output embedding and
 pre-softmax projection share one matrix, valid because the BPE vocabulary is shared
@@ -131,6 +139,17 @@ across both languages, both Latin-script).
 
 Must be disabled for any language pair not sharing a script. Guarded by
 `share_embeddings` in config.
+
+Implemented in M2/M3 as plain parameter aliasing — the same `nn.Parameter` object is
+referenced from the source embedding, the target embedding and the output projection
+— so gradients from all three paths accumulate into one `.grad`. Verified by object
+identity rather than by equal values (`test_tying_shares_storage_not_just_values`),
+and the gradient sum is checked against the three paths computed in isolation.
+
+The `sqrt(d_model)` scale is applied at the **lookup only**, never in the output
+projection: the same matrix is wanted at norm `sqrt(d_model)` as an embedding and at
+entry-variance `1/d_model` as a pre-softmax projection, and it cannot be both at
+once. See §7.2 of `docs/math_derivations.md`.
 
 ---
 
@@ -159,6 +178,55 @@ It exists solely so the property test can measure *unscaled* logit variance with
 reimplementing the scoring step, turning the paper's footnote 4 into a measured fact.
 Never used in production paths; the default is exactly `1/sqrt(d_k)` and that
 default is itself asserted (`test_default_scale_equals_one_over_sqrt_dk`).
+
+---
+
+## Findings
+
+Observations about the paper itself, as distinct from choices this project made.
+
+### F1 — The base model counts 63.1M parameters, not the published 65M
+
+Table 3 reports 65×10⁶ parameters for the base model. Counting the architecture
+exactly as specified — 37000 joint BPE vocabulary, `d_model` 512, `N` = 6,
+`d_ff` 2048, three-way tied embeddings, post-LN, biases on all projections — gives
+
+| Component | Count |
+|---|---|
+| tied embedding, `37000 · 512` | 18,944,000 |
+| 6 encoder layers, `3,152,384` each | 18,914,304 |
+| 6 decoder layers, `4,204,032` each | 25,224,192 |
+| **total** | **63,082,496** |
+
+a 1.92M (3.0%) shortfall. The arithmetic is derived in §8 of
+`docs/math_derivations.md`.
+
+The gap does not close under any reading found so far:
+
+- the sinusoidal encoding is parameter-free, so it cannot account for it;
+- biases on attention and feed-forward projections are already counted (removing
+  them would *lower* the count by 52k);
+- untying any one of the three embedding uses overshoots by 18.9M rather than
+  landing on 65M;
+- a final `LayerNorm` on each stack would add only 2,048.
+
+Reaching 65M would need roughly 3,750 extra vocabulary rows (~40,750 total), which
+no reading of §5.1 supports. The paper states the figure to two significant figures,
+and 63.08M does not round to 65M, so this is recorded as unexplained rather than
+reconciled.
+
+**How it is handled in tests.** Two assertions, deliberately of different strengths:
+
+- `test_base_config_parameter_count_matches_the_closed_form` asserts the exact
+  63,082,496. This is the real structural check — a missing LayerNorm, an untied
+  embedding, a weight-shared stack, a dropped bias or a learned positional table each
+  changes the number.
+- `test_base_config_parameter_count_is_close_to_the_published_figure` asserts only
+  that the count is within 5% of 65M, and says in its docstring that it is the weaker
+  claim.
+
+Loosening the first test to make 65M pass would discard the only sharp structural
+check on the architecture, so it was not done.
 
 ---
 

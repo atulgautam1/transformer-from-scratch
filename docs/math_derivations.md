@@ -349,10 +349,267 @@ size 1 and broadcast for free.
 
 ---
 
+## 4. Positional encoding (sec. 3.5)
+
+### 4.1 Why it is needed at all
+
+Attention is permutation-equivariant. For a permutation matrix `P`,
+
+    softmax((PQ)(PK)^T / sqrt(d_k))(PV) = P · softmax(QK^T/sqrt(d_k))V
+
+because `(PQ)(PK)^T = P (QK^T) P^T` and the row-wise softmax commutes with a
+permutation of rows. So the attention block cannot distinguish a sentence from any
+reordering of it. Position has to enter through the representation itself.
+
+### 4.2 Definition
+
+    PE(pos, 2i)   = sin(pos · w_i),      PE(pos, 2i+1) = cos(pos · w_i)
+    w_i           = 1 / 10000^(2i/d_model)
+
+Dimension pair `i` is a clock of angular frequency `w_i`. The wavelengths `2*pi/w_i`
+form a geometric progression from `2*pi` to `2*pi*10000`: the fast clocks separate
+adjacent positions, the slow ones carry absolute position across a long sequence.
+
+Computed as `w_i = exp(-(2i/d_model) * ln 10000)` for stability.
+
+### 4.3 Constant norm
+
+    ||PE(pos)||^2 = sum_i [sin^2(pos*w_i) + cos^2(pos*w_i)] = sum_i 1 = d_model/2
+
+by the Pythagorean identity, once per dimension pair. Every positional vector lies on
+a sphere of radius `sqrt(d_model/2)`, independent of `pos`: the encoding carries
+direction, not magnitude. Tested by
+`test_positional_norm_is_constant_sqrt_d_model_over_two`, and the first thing to
+check, because any sin/cos interleaving slip destroys it immediately.
+
+### 4.4 Relative position is a position-independent rotation
+
+The paper's stated motivation. By the angle-addition formulae, with `t = pos*w_i` and
+`p = k*w_i`:
+
+    [ PE(pos+k, 2i)   ]   [  cos(k*w_i)  sin(k*w_i) ] [ PE(pos, 2i)   ]
+    [ PE(pos+k, 2i+1) ] = [ -sin(k*w_i)  cos(k*w_i) ] [ PE(pos, 2i+1) ]
+
+So `PE(pos+k) = R(k) PE(pos)` with `R(k)` block-diagonal of 2x2 rotations -- and
+`R(k)` does not depend on `pos`. One fixed linear map therefore implements "k tokens
+back" at every absolute position, which is what makes relative attention learnable by
+a linear projection inside the attention block. Tested by
+`test_relative_position_is_a_pos_independent_rotation`, which builds `R(k)` from the
+offset alone.
+
+Two corollaries, both tested:
+
+    <PE(pos), PE(pos+k)> = sum_i cos(k*w_i)        — independent of pos
+    <PE(p+k), PE(q+k)>   = <PE(p), PE(q)>          — the shift is an isometry
+
+The second is the full Gram-matrix statement; the first is its diagonal.
+
+### 4.5 Why not least squares
+
+Recovering `R(k)` numerically from the table with `lstsq` fails: over a short window
+the slowest clock (`w ~ 1e-3` at `d_model = 8`) barely turns, so the stacked table is
+near rank-deficient and the solve is numerically meaningless. The Gram-matrix form
+above needs no inverse. Recorded because the ill-conditioning is not obvious, and the
+resulting test failure looks exactly like an implementation bug.
+
+### 4.6 Learned encodings (Table 3, row E)
+
+The paper tried learned position embeddings and reports "nearly identical results".
+It keeps the sinusoids because they extrapolate: the closed form assigns a sensible
+encoding to a position never seen in training, whereas a learned table has no row for
+it. Implemented as `LearnedPositionalEncoding`, which raises rather than reading out
+of bounds, and costs `2 * max_seq_len * d_model` parameters (one table per stack).
+
+---
+
+## 5. Layer normalisation (sec. 3.1)
+
+### 5.1 Definition
+
+Per feature vector `x` in `R^d`, with statistics taken over FEATURES, independently
+for every `(batch, position)` pair:
+
+    mu    = (1/d) sum_i x_i
+    var   = (1/d) sum_i (x_i - mu)^2        <- biased: divide by d, not d-1
+    x_hat = (x - mu) / sqrt(var + eps)
+    y     = gamma * x_hat + beta
+
+Nothing is shared across the batch. That is the whole difference from BatchNorm, and
+it is why LayerNorm behaves identically at train and eval time and works with
+variable-length sequences.
+
+`torch.var` defaults to the unbiased estimator, so it must be called with
+`correction=0`. Using `d-1` scales every output by `sqrt((d-1)/d)` -- a 0.1% error at
+`d_model = 512`, invisible to a loose tolerance and wrong at every width. Tested by
+`test_layernorm_uses_biased_variance`.
+
+### 5.2 The two invariances
+
+    LN(x + c*1) = LN(x)        any scalar c
+    LN(a*x)     = LN(x)        any a > 0
+
+Shift: adding `c` moves `mu -> mu + c`, so the numerator `x_i + c - (mu + c)` is
+unchanged, and `var` is unchanged. Scale: `mu -> a*mu` and `var -> a^2 var`, so
+
+    (a x_i - a mu) / sqrt(a^2 var) = a (x_i - mu) / (a sqrt(var)) = x_hat
+
+using `a > 0` to pull `a` out of the root as `+a`. For `a < 0` the root yields `|a|`
+and the normalised vector flips sign -- the invariance is to POSITIVE scaling only,
+and `LN(-x) = -LN(x)`.
+
+Both are exact only at `eps = 0`. `eps` does not scale with `a`, so shrinking `x`
+makes `eps` relatively larger and pulls `x_hat` toward zero; the output variance is
+in fact `var/(var + eps)`. This is correction 1 in `docs/testing_strategy.md`, and
+the tests set a small `eps` with a stated tolerance rather than asserting an identity
+that is false at the default.
+
+### 5.3 Post-norm vs pre-norm (deviation D6)
+
+    POST (published)   y = LayerNorm(x + Dropout(Sublayer(x)))
+    PRE                y = x + Dropout(Sublayer(LayerNorm(x)))
+
+Pre-norm leaves an unnormalised identity path from input to output, so at
+initialisation the stack is close to the identity and gradients reach the first layer
+undamped -- such models train without a warmup schedule. Post-norm routes every
+residual sum through a normalisation, breaking that path, which is precisely why the
+paper needs 4000 warmup steps (sec. 5.3).
+
+A pre-norm stack must end with one extra LayerNorm, because its last operation is a
+residual add and the stream would otherwise reach the output projection
+unnormalised. Post-norm needs none, and Figure 1 shows none. Tested by
+`test_final_norm_exists_only_for_prenorm`.
+
+The crisp discriminator between the two wirings: feed a sublayer that returns zeros.
+Pre-norm returns `x` bit-for-bit; post-norm returns `LayerNorm(x)`.
+
+### 5.4 Why normalisation is needed here at all
+
+The residual stream accumulates: each sublayer adds its output to `x`. At `N = 6`
+encoder plus 6 decoder layers that is 30 additions (two sublayers per encoder layer,
+three per decoder layer). LayerNorm holds the scale fixed at every step.
+
+---
+
+## 6. Position-wise feed-forward (sec. 3.3)
+
+    FFN(x) = max(0, x W_1 + b_1) W_2 + b_2,      d_ff = 4 * d_model
+
+### 6.1 What "position-wise" means
+
+`FFN(X)_i = f(x_i)`: output row `i` depends on input row `i` alone. Two consequences,
+both tested, in increasing strength:
+
+1. **Permutation equivariance.** `FFN(P X) = P FFN(X)`.
+2. **Position independence.** Perturbing `x_j` changes output row `j` and nothing
+   else.
+
+The second is strictly sharper: any symmetric position-mixing map -- adding the mean
+over positions, say -- is equivariant while mixing information freely. Only
+independence rules that out, and with it established, attention is the *only*
+operation in the architecture that moves information between positions. That division
+of labour is the cleanest way to read Figure 1.
+
+Equivalently this is a 1-D convolution of kernel width 1, which is how the paper
+describes it. Applying `nn.Linear` to a `(B, L, d_model)` tensor already acts
+row-wise, so no convolution is needed to get there.
+
+### 6.2 Piecewise linearity, and a trap
+
+Where every pre-activation is positive the layer is exactly affine:
+
+    FFN(x) = x (W_1 W_2) + (b_1 W_2 + b_2)
+
+The ReLU's entire contribution is choosing *which* units are clipped.
+
+The trap: it is tempting to test for non-linearity with `FFN(2x) != 2 FFN(x)`. That
+test FAILS on a correct implementation. ReLU is positively homogeneous of degree 1
+(`relu(a z) = a relu(z)` for `a > 0`) and the biases initialise to zero, so a
+zero-bias ReLU network satisfies `f(ax) = a f(x)` exactly. Non-linearity must instead
+be shown by breaking a property exclusive to linear maps: `FFN(-x) != -FFN(x)`, or
+failure of additivity. Both are tested, and the positive homogeneity is itself
+asserted so the wrong test is not written again.
+
+### 6.3 Parameter share
+
+Per layer: `2*d_model*d_ff + d_ff + d_model`. At the base config that is 2,099,712
+against 1,050,624 for the attention block beside it -- the feed-forward sublayer is
+roughly two thirds of each layer's parameters.
+
+---
+
+## 7. Embeddings, the sqrt(d_model) scale, and tying (sec. 3.4)
+
+### 7.1 Why the scale
+
+The embedding output is added to a positional vector of fixed norm `sqrt(d_model/2)`
+-- about 16 at `d_model = 512`. With per-entry variance `1/d_model`,
+
+    E||e||^2 = d_model * (1/d_model) = 1
+
+so an unscaled embedding row has norm ~1 and would be swamped by position roughly
+16:1. Multiplying by `sqrt(d_model)` gives norm ~`sqrt(d_model)` = 22.6, and the two
+addends are comparable (ratio `1/sqrt(2)`). Tested from both sides, in
+`test_scaled_embedding_norm_is_comparable_to_the_positional_norm` and
+`test_positional_norm_is_comparable_to_the_scaled_embedding_norm`, so changing one
+module without the other fails a test.
+
+### 7.2 Why the scale belongs in the lookup only
+
+The tied matrix has two jobs with incompatible scale requirements:
+
+| role | wants |
+|---|---|
+| lookup | rows of norm ~`sqrt(d_model)`, to match the positional encoding |
+| pre-softmax projection, `logits = h W^T` | entries of variance `1/d_model`, to keep logits O(1) |
+
+One matrix cannot be at both scales at once, so it is stored at the projection's
+scale and boosted at the lookup. That asymmetry *is* the `* sqrt(d_model)`, and it is
+why the constant belongs in the forward pass rather than in the initialiser. Applying
+it on the output side as well would multiply every logit by 22.6 and saturate the
+softmax at step zero. Tested by `test_tied_projection_does_not_apply_the_scale`.
+
+### 7.3 Three-way tying
+
+Source embedding, target embedding and pre-softmax projection are one
+`nn.Parameter`. Legal only with a joint source/target vocabulary (sec. 5.1).
+
+- **Cost.** At base, one matrix is `37000 * 512` = 18,944,000 parameters; untying all
+  three uses would add 37.9M to a 63.1M model.
+- **Representation.** `logit_v = <h, W_v>`, so tying forces "the direction that means
+  token `v` on the way in" to equal "the direction that predicts `v` on the way out".
+  A strong and sensible prior.
+- **Gradients.** All three paths accumulate into one `.grad` by the ordinary rules of
+  autograd, so the embedding receives signal from every output position and not only
+  from positions where the token appears as input. Tested by
+  `test_tied_gradients_sum_over_all_three_paths`, which compares the accumulated
+  gradient against the sum of the three computed in isolation.
+
+---
+
+## 8. Parameter count of the base model
+
+Exact count for the published architecture (37000 joint vocabulary, `d_model` 512,
+`N` = 6, `d_ff` 2048, three-way tying, post-norm):
+
+| Component | Count |
+|---|---|
+| tied embedding, `37000 * 512` | 18,944,000 |
+| attention block, `4*512^2 + 4*512` | 1,050,624 |
+| feed-forward, `2*512*2048 + 2048 + 512` | 2,099,712 |
+| LayerNorm, `2*512` | 1,024 |
+| encoder layer = attn + ff + 2 LN | 3,152,384 |
+| decoder layer = 2 attn + ff + 3 LN | 4,204,032 |
+| **total** = `18,944,000 + 6*3,152,384 + 6*4,204,032` | **63,082,496** |
+
+The paper's Table 3 reports 65 x 10^6. The 1.92M residual is unexplained -- see
+finding F1 in `docs/deviations.md`. `test_base_config_parameter_count_matches_the
+_closed_form` asserts the exact figure above; a second, deliberately weaker test
+asserts only that the count is within 5% of the published one.
+
+---
+
 ## Pending (later milestones)
 
-Derivations to be written as each component lands: positional encoding rotation
-property and constant norm (M2); LayerNorm and its `eps` sensitivity (M2);
-`sqrt(d_model)` embedding scale and weight tying (M2); label-smoothing KL form and
-its effect on calibration (M4); the Noam schedule's closed form and its interaction
-with post-LN (M4); length-penalized beam search (M7).
+Derivations to be written as each component lands: label-smoothing KL form and its
+effect on calibration (M4); the Noam schedule's closed form and its interaction with
+post-LN (M4); length-penalized beam search (M7).

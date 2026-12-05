@@ -113,9 +113,9 @@ integer-valued quantities, structural zeros, and RNG reproducibility (where
 `torch.equal` is the correct assertion because identical seeds must give identical
 bits).
 
-## Current status (M0 + M1)
+## Current status (M0 - M3)
 
-122 tests passing. Components covered so far:
+345 tests passing. Components covered so far:
 
 | Component | Property | Category |
 |---|---|---|
@@ -171,18 +171,87 @@ bits).
 | | Python, NumPy and torch RNGs all covered | bitwise |
 | | `auto` device falls back to CPU | exact |
 
+| `LayerNorm` | Forward matches `nn.LayerNorm`, 1-4 leading dims | tolerance |
+| | Backward matches `nn.LayerNorm` (input, gamma, beta) | tolerance |
+| | Analytic gradients match finite differences | `gradcheck` |
+| | Variance is biased (`/d`), and the unbiased form is excluded | tolerance |
+| | Output has mean 0, variance 1 per position (as `eps -> 0`) | tolerance |
+| | Perturbing one position leaves others unchanged | **exact** |
+| | `LN(x + c) == LN(x)` | tolerance |
+| | `LN(a*x) == LN(x)` for `a > 0` (as `eps -> 0`) | tolerance |
+| | `LN(-x) == -LN(x)`: invariance is to positive scaling only | tolerance |
+| | Constant input gives zeros, not NaN (what `eps` is for) | tolerance |
+| | Affine params applied elementwise; `2*d_model` of them | exact |
+| `SublayerConnection` | Pre-norm + zero sublayer is the exact identity | **exact** |
+| | Post-norm + zero sublayer is `LayerNorm(x)` | tolerance |
+| | Post-norm matches `LayerNorm(x + Sublayer(x))` | tolerance |
+| | Pre-norm matches `x + Sublayer(LayerNorm(x))` | tolerance |
+| | The two wirings are not the same function | tolerance |
+| | Residual path carries gradient with a dead branch | exact |
+| | Analytic gradients match finite differences, both wirings | `gradcheck` |
+| `positional` | Table matches the closed form, evaluated scalar-wise | tolerance |
+| | `PE(0)` is exactly `[0, 1, 0, 1, ...]` | **exact** |
+| | Frequencies are a geometric progression; fastest `w = 1` | tolerance |
+| | `\|\|PE(pos)\|\| == sqrt(d_model/2)` for all pos | tolerance |
+| | `<PE(pos), PE(pos+k)>` depends only on `k` | tolerance |
+| | `PE(pos+k) == R(k) PE(pos)` for `R(k)` built from `k` alone | tolerance |
+| | Shifting a window preserves the whole Gram matrix (isometry) | tolerance |
+| | Similarity decreases over the first few offsets | exact |
+| | Extending `max_seq_len` does not change existing rows | **exact** |
+| | Table is a non-persistent buffer, contributes no parameters | exact |
+| | Odd `d_model` and over-long sequences rejected | raises |
+| | Learned variant: gradient only at used positions | **exact** |
+| | Learned variant cannot extrapolate | raises |
+| `PositionwiseFeedForward` | Matches `max(0, xW1+b1)W2+b2` recomputed from the weights | tolerance |
+| | Affine where no pre-activation is clipped | tolerance |
+| | Positively homogeneous at zero bias (and why that is not a bug) | tolerance |
+| | Not odd and not additive, so genuinely non-linear | tolerance |
+| | Perturbing one position leaves others unchanged | **exact** |
+| | Permutation equivariant | tolerance |
+| | Same map at every position; leading dims inert | tolerance |
+| | Clipped units contribute exactly zero | **exact** |
+| | Permanently dead unit receives exactly zero gradient | **exact** |
+| | Param count `== 2*d_model*d_ff + d_ff + d_model` | **exact** |
+| | Analytic gradients match finite differences (away from the kink) | `gradcheck` |
+| `TokenEmbedding` | Output `== weight[idx] * sqrt(d_model)` | **exact** |
+| | Scale is `sqrt(d_model)`, not another power | tolerance |
+| | Scaled norm comparable to the positional norm | statistical |
+| | Init std `~ 1/sqrt(d_model)`, not `nn.Embedding`'s default | statistical |
+| | Pad row is exactly zero and receives no gradient | **exact** |
+| | Gradient reaches only the rows looked up | **exact** |
+| | Repeated token accumulates gradient per occurrence | tolerance |
+| | Out-of-range ids rejected | raises |
+| `TiedOutputProjection` | Shares the `Parameter` object, by identity and `data_ptr` | exact |
+| | Tied pair counts one matrix, not two | **exact** |
+| | Gradient equals the sum over all three tied paths | tolerance |
+| | Does **not** apply the `sqrt(d_model)` scale | tolerance |
+| | `logit[v] == <hidden, weight[v]>`, checked per token | tolerance |
+| | An embedding row scores itself highest | exact |
+| | Returns raw logits, not probabilities | exact |
+| `Transformer` | Future target tokens cannot affect earlier logits | **exact** |
+| | ... and that test fails without the causal mask (its own control) | exact |
+| | Cross-attention is **not** causally masked | tolerance |
+| | Masked source content cannot reach any logit (`L_tgt != L_src`) | **exact** |
+| | Trailing source padding does not change the encoding | tolerance |
+| | Explicit masks match the masks built from `pad_id` | **exact** |
+| | Logits align position-for-position with the decoder input | exact |
+| | `forward` equals `encode` then `decode` | **exact** |
+| | Batch elements are independent | tolerance |
+| | Base param count `== 63,082,496` (closed form; see finding F1) | **exact** |
+| | ... and within 5% of the published 65M (the weaker claim) | exact |
+| | Sinusoidal encoding adds 0 parameters; learned adds `2*L*d` | **exact** |
+| | Untying costs exactly `2*vocab*d_model` | **exact** |
+| | Layers are independent, not weight-shared; count scales with `N` | exact |
+| | Final norm exists only for pre-norm | exact |
+| | Every parameter receives non-zero gradient | exact |
+| | Encoder receives gradient, so cross-attention reaches memory | exact |
+| | All four shipped configs build a model | exact |
+| | Over-long sequences and bad shapes rejected | raises |
+
 ## Deferred to later milestones
 
 Properties already designed but not yet implementable, listed so they are not lost:
 
-- **LayerNorm** (M2): vs `nn.LayerNorm` fwd+bwd; `gradcheck`; scale invariance per
-  correction 1 above.
-- **Positional encoding** (M2): `PE(pos+k) = R(k) PE(pos)` rotation; `||PE(pos)||`
-  constant at `sqrt(d_model/2)`; `PE(pos) . PE(pos+k)` independent of `pos`.
-- **Embeddings** (M2): output `== weight[idx] * sqrt(d_model)`; tying shares storage
-  and sums gradients from all three paths.
-- **Full model** (M3): parameter count `== 65M` for `base.yaml`; prefix consistency
-  end-to-end.
 - **Label smoothing** (M4): `eps=0` reduces exactly to `F.cross_entropy`; loss
   minimized at the smoothed distribution, not one-hot; pad positions contribute zero.
 - **Noam schedule** (M4): closed-form match; peak exactly at `step == warmup`.
